@@ -1510,6 +1510,11 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn format_binding(control_key: &str) -> String {
+    binding_names(control_key, vk_label)
+}
+
+/// A control's keys, each named by `name`, as the F10 Controls tab lists them.
+fn binding_names(control_key: &str, name: fn(u8) -> String) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
@@ -1525,7 +1530,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             } else {
                 let names: Vec<String> = trimmed
                     .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_label))
+                    .filter_map(|p| parse_vk(p.trim()).map(name))
                     .collect();
                 if names.is_empty() {
                     meta.default_text.to_owned()
@@ -1535,7 +1540,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_label(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
@@ -1580,7 +1585,8 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    // The file's names, not the layout's: an export is read on other machines.
+    let shown = binding_names(control_key, vk_name);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
