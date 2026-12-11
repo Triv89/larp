@@ -755,6 +755,35 @@ fn vk_name(vk: u8) -> String {
     }
 }
 
+/// The key as the layout prints it on the cap: `character`, the layout's
+/// character for `vk` ([`layout_character`]), when it has a printable one,
+/// else [`vk_name`] — the name `controls.ini` keeps, so what is stored does not
+/// depend on the layout that was active when the key was bound.
+fn label_in_layout(vk: u8, character: Option<char>) -> String {
+    match character {
+        Some(c) if !c.is_control() && c != ' ' => c.to_ascii_uppercase().to_string(),
+        _ => vk_name(vk),
+    }
+}
+
+/// [`label_in_layout`] for the layout that is active now.
+fn vk_label(vk: u8) -> String {
+    label_in_layout(vk, layout_character(vk))
+}
+
+/// The character the active layout puts on `vk`'s key, if it has one:
+/// `MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR)`. Its high bit marks a dead key,
+/// whose base character is still the one printed on the cap.
+fn layout_character(vk: u8) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+    };
+    // The character of a key that is not part of the layout (a mouse button, F1,
+    // the ISO key next to left Shift on a layout without one) is 0: no name.
+    let mapped = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(0)) };
+    char::from_u32(mapped & 0x7fff_ffff)
+}
+
 fn normalize_rebind_vk(vk: u8) -> u8 {
     match vk {
         0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
@@ -1486,7 +1515,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             } else {
                 let names: Vec<String> = trimmed
                     .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
+                    .filter_map(|p| parse_vk(p.trim()).map(vk_label))
                     .collect();
                 if names.is_empty() {
                     meta.default_text.to_owned()
@@ -1496,7 +1525,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_label(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
@@ -1519,7 +1548,8 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
         mark_custom(s);
     })?;
-    Ok((name, path))
+    // The file keeps `name`; the note names the key as the layout prints it.
+    Ok((vk_label(vk), path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -4695,6 +4725,40 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    /// The German keys from #5883: the label is the character on the cap, not the US name.
+    /// `0xDC` is a dead key, so `MapVirtualKeyExW` sets the high bit and its base character is
+    /// what the cap prints; space and a key the layout does not have keep their name.
+    #[test]
+    fn a_key_is_labelled_with_the_character_the_layout_puts_on_it() {
+        for (vk, character, label) in [
+            (0xBA, Some('ü'), "ü"),
+            (0xC0, Some('ö'), "ö"),
+            (0xDE, Some('ä'), "ä"),
+            (0xDB, Some('ß'), "ß"),
+            (0xBF, Some('#'), "#"),
+            (0xBB, Some('+'), "+"),
+            (0xE2, Some('<'), "<"),
+            (0xDC, Some('^'), "^"),
+            (0x41, Some('a'), "A"),
+            (0xBA, None, "Semicolon"),
+            (0x20, Some(' '), "Space"),
+            (0x70, None, "F1"),
+            (0x01, None, "Mouse1"),
+        ] {
+            assert_eq!(label_in_layout(vk, character), label, "vk {vk:#04X}");
+        }
+    }
+
+    /// What `controls.ini` stores stays the US name on every layout; only the label moves.
+    /// If this ever changes, a config written on one layout stops parsing on another.
+    #[test]
+    fn the_stored_name_does_not_follow_the_layout() {
+        assert_eq!(vk_name(0xBA), "Semicolon");
+        assert_eq!(vk_name(0xC0), "Grave");
+        assert_eq!(vk_name(0xDE), "Quote");
+        assert_eq!(vk_name(0xE2), "0xE2");
     }
 
     #[test]
