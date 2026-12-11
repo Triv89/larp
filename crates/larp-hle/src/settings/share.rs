@@ -846,6 +846,50 @@ mod tests {
     }
 
     #[test]
+    fn custom_backup_uses_effective_legacy_binding_precedence() {
+        let store = mouse::isolate_store_for_test("backup-alias-precedence");
+        let path = store.seed_ini(
+            "profile = custom\nmove_up = W\nmoveup = Up, Mouse4\nright_stick_up = I\nrightstickup = F8, Mouse5\n",
+        );
+        let state = State {
+            path: path.with_file_name("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        // The runtime resolves legacy spellings first. The backup must export
+        // those effective keys rather than the conflicting canonical values.
+        let text = render(&snapshot(&state));
+        let planned = plan(&parse(&text).expect("our own export parses"));
+        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+        assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+        assert!(
+            planned.controls.binds.contains(&("move_up", Some("Up, Mouse4".to_owned()))),
+            "{:?}",
+            planned.controls.binds
+        );
+        assert!(
+            planned.controls.binds.contains(&("right_stick_up", Some("F8, Mouse5".to_owned()))),
+            "{:?}",
+            planned.controls.binds
+        );
+
+        mouse::import_controls(&planned.controls).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        for expected in ["move_up = Up, Mouse4", "right_stick_up = F8, Mouse5"] {
+            assert!(saved.lines().any(|line| line == expected), "{expected}\n{saved}");
+        }
+        assert!(!saved.lines().any(|line| line.starts_with("moveup =")));
+        assert!(!saved.lines().any(|line| line.starts_with("rightstickup =")));
+        assert_eq!(mouse::format_binding("move_up"), "Up, Mouse4");
+        assert_eq!(mouse::format_binding("right_stick_up"), "F8, Mouse5");
+    }
+
+    #[test]
     fn a_choice_of_every_option_round_trips() {
         // Each option's every value, as the export would write it.
         for def in SETTINGS.iter() {
