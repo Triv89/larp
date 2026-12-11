@@ -775,6 +775,10 @@ fn vk_label(vk: u8) -> String {
 /// `MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR)`. Its high bit marks a dead key,
 /// whose base character is still the one printed on the cap.
 fn layout_character(vk: u8) -> Option<char> {
+    #[cfg(test)]
+    if let Some(layout) = TEST_LAYOUT.with(std::cell::Cell::get) {
+        return layout(vk);
+    }
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
     };
@@ -782,6 +786,12 @@ fn layout_character(vk: u8) -> Option<char> {
     // the ISO key next to left Shift on a layout without one) is 0: no name.
     let mapped = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(0)) };
     char::from_u32(mapped & 0x7fff_ffff)
+}
+
+// A test stands in for the active layout, so it runs the same on every keyboard.
+#[cfg(test)]
+thread_local! {
+    static TEST_LAYOUT: std::cell::Cell<Option<fn(u8) -> Option<char>>> = const { std::cell::Cell::new(None) };
 }
 
 fn normalize_rebind_vk(vk: u8) -> u8 {
@@ -4759,6 +4769,60 @@ mod tests {
         assert_eq!(vk_name(0xC0), "Grave");
         assert_eq!(vk_name(0xDE), "Quote");
         assert_eq!(vk_name(0xE2), "0xE2");
+    }
+
+    /// The F10 menu and the rebind note name a key by its cap, but the settings export and
+    /// controls.ini keep the US name: an export is read on other machines and layouts, and its
+    /// import (`clean_binding`) only knows those names. The store is process-wide, so the case
+    /// runs in its own process with its own controls.ini.
+    #[test]
+    fn the_menu_shows_the_layout_while_the_export_and_the_file_keep_key_names() {
+        const CASE: &str = "LARP_TEST_LAYOUT_LABELS_CASE";
+        if std::env::var_os(CASE).is_some() {
+            fn german(vk: u8) -> Option<char> {
+                match vk {
+                    0xBA => Some('ü'),
+                    0xC0 => Some('ö'),
+                    0xBF => Some('#'),
+                    _ => None,
+                }
+            }
+            let ini = PathBuf::from(std::env::var_os("LARP_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            TEST_LAYOUT.with(|layout| layout.set(Some(german)));
+
+            assert_eq!(format_binding("move_up"), "ö, #");
+            let exported = binding_text("move_up");
+            assert_eq!(exported.as_deref(), Some("Grave, Slash"));
+            assert_eq!(clean_binding(exported.as_deref().unwrap()).as_deref(), Some("Grave, Slash"));
+
+            let (note, saved) = rebind_control("move_up", 0xBA).unwrap();
+            assert_eq!(note, "ü");
+            assert_eq!(format_binding("move_up"), "ü");
+            assert_eq!(binding_text("move_up").as_deref(), Some("Semicolon"));
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert_eq!(parse_ini_text(&text).get("move_up").map(String::as_str), Some("Semicolon"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("larp-layout-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        std::fs::write(&ini, "move_up = Grave, Slash\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env("LARP_CONTROLS_INI", &ini)
+            .env(CASE, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
