@@ -959,6 +959,7 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+mod catalog;
 mod created;
 pub(crate) mod host;
 mod known;
@@ -986,6 +987,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub use make::configure_preload_threads;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

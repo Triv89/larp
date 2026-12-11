@@ -917,6 +917,7 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 
 struct LiveStore {
     path: PathBuf,
+    loaded_from_disk: bool,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
@@ -1009,29 +1010,32 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return Vec::new();
-                }
-                // A key named twice counts once.
-                let mut parsed = Vec::new();
-                for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
-                    if !parsed.contains(&vk) {
-                        parsed.push(vk);
-                    }
-                }
-                if !parsed.is_empty() {
-                    return parsed;
+/// `Some([])` is explicitly unbound; `None` uses the built-in binding.
+fn configured_keys(custom: &HashMap<String, String>, names: &[&str]) -> Option<Vec<u8>> {
+    for &name in names {
+        if let Some(raw) = custom.get(name) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+                return Some(Vec::new());
+            }
+            // A key named twice counts once.
+            let mut parsed = Vec::new();
+            for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
+                if !parsed.contains(&vk) {
+                    parsed.push(vk);
                 }
             }
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
         }
-        vec![default]
+    }
+    None
+}
+
+fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    let key_for = |names: &[&str], default: u8| {
+        configured_keys(custom, names).unwrap_or_else(|| vec![default])
     };
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
@@ -1171,18 +1175,59 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     let mut joined = out_lines.join(eol);
     joined.push_str(eol);
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
+    }
     joined
 }
 
-fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+/// Publish a complete first save without replacing a file the store never read.
+#[cfg(windows)]
+fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    // canonicalize supplies the extended-length prefix for long Windows paths.
+    let from = tmp.canonicalize()?;
+    let to = from.with_file_name(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(&from), wide(&to));
+    // SAFETY: both buffers are NUL-terminated and live for the duration of the call.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish_new(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
+fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("ini.new");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    let mut attempt = 0;
+    let (tmp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{attempt}.new", std::process::id()));
+        let tmp = PathBuf::from(name);
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = std::io::Write::write_all(&mut file, text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| {
+        if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) }
+    });
+    let _ = std::fs::remove_file(tmp);
+    result
 }
 
 fn sync_atomics(s: &LiveStore) {
@@ -1372,6 +1417,7 @@ fn store() -> &'static Mutex<LiveStore> {
         );
 
         let live = LiveStore {
+            loaded_from_disk: loaded_path.is_some(),
             path: loaded_path.unwrap_or_else(default_controls_save_path),
             raw_text,
             entries: custom,
@@ -1415,16 +1461,19 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text) = {
+    // Serialize writers through the rename, without making input polling wait for disk I/O.
+    static SAVED: Mutex<bool> = Mutex::new(false);
+    let mut saved = SAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
+        (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
     };
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    save_atomic(&path, &text, loaded || *saved).map_err(|e| e.to_string())?;
+    *saved = true;
+    Ok(path)
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -1595,9 +1644,31 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// The key text of a control as the F10 Controls tab has it now, for the
-/// settings export: key names joined by `, `, or `none` when unbound.
+/// Bindings that `controls.ini` supports without a row in F10.
+pub(crate) const INI_ONLY_BINDINGS: &[&str] = &["melee", "confirm", "cancel", "pause", "map"];
+
+/// The canonical name and aliases of a binding accepted by settings import.
+pub(crate) fn binding_spec(key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    CONTROLS
+        .iter()
+        .find(|m| m.key == key)
+        .map(|m| (m.key, m.aliases))
+        .or_else(|| {
+            INI_ONLY_BINDINGS
+                .iter()
+                .copied()
+                .find(|&name| name == key)
+                .map(|name| (name, &[][..]))
+        })
+}
+
+/// The key text for settings export. For bindings without a menu row,
+/// keep `default` distinct from an explicit binding or `none`.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
+    if INI_ONLY_BINDINGS.contains(&control_key) {
+        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        return Some(ini_only_binding_text(&guard.entries, control_key));
+    }
     // The file's names, not the layout's: an export is read on other machines.
     let shown = binding_names(control_key, vk_name);
     match shown.as_str() {
@@ -1605,6 +1676,24 @@ pub(crate) fn binding_text(control_key: &str) -> Option<String> {
         "(unbound)" => Some("none".to_owned()),
         _ => Some(shown),
     }
+}
+
+fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str) -> String {
+    match configured_keys(entries, &[key]) {
+        None => "default".to_owned(),
+        Some(keys) if keys.is_empty() => "none".to_owned(),
+        Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn auxiliary_binding_export_keeps_defaults_distinct_from_unbound_keys() {
+    let entries = parse_ini_text("map = none\nconfirm = F8\nmelee = Mouse3, B, Mouse3\n");
+    assert_eq!(ini_only_binding_text(&entries, "map"), "none");
+    assert_eq!(ini_only_binding_text(&entries, "confirm"), "F8");
+    assert_eq!(ini_only_binding_text(&entries, "melee"), "Mouse3, B");
+    assert_eq!(ini_only_binding_text(&entries, "cancel"), "default");
 }
 
 /// A key text from a settings file checked and written the way the file
@@ -1629,8 +1718,8 @@ pub(crate) struct ControlsImport {
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
-    /// Control key (`CONTROLS`) and its key text (`clean_binding`'s).
-    pub(crate) binds: Vec<(&'static str, String)>,
+    /// Control key and its checked key text, or `None` to restore the default.
+    pub(crate) binds: Vec<(&'static str, Option<String>)>,
 }
 
 impl ControlsImport {
@@ -1702,12 +1791,18 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
         }
         for (key, value) in &c.binds {
-            let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
-            for &alias in meta.aliases {
+            let Some((key, aliases)) = binding_spec(key) else { continue };
+            for &alias in aliases {
                 s.entries.remove(alias);
             }
-            s.entries.insert(meta.key.to_owned(), value.clone());
-            s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
+            if let Some(value) = value {
+                s.entries.insert(key.to_owned(), value.clone());
+                s.raw_text = upsert_ini_key(&s.raw_text, key, aliases, value);
+            } else {
+                s.entries.remove(key);
+                let names: Vec<_> = std::iter::once(key).chain(aliases.iter().copied()).collect();
+                s.raw_text = remove_ini_keys(&s.raw_text, &names);
+            }
         }
         if !c.binds.is_empty() {
             mark_custom(s);
@@ -1883,7 +1978,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend_from_slice(INI_ONLY_BINDINGS);
     names
 }
 
@@ -1907,6 +2002,9 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     let mut joined = kept.join(eol);
     if !joined.is_empty() {
         joined.push_str(eol);
+    }
+    if text.starts_with('\u{FEFF}') {
+        joined.insert(0, '\u{FEFF}');
     }
     joined
 }
@@ -3885,66 +3983,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
-pub(crate) struct StoreTestGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    prev_path: PathBuf,
-    prev_raw_text: String,
-    prev_entries: HashMap<String, String>,
-    prev_sens: f32,
-    prev_invert_y: bool,
-    prev_wheel_invert: bool,
-    prev_auto_center: AutoCenterMode,
-    prev_keyboard_driving: bool,
-    prev_enabled: bool,
-    prev_profile: Profile,
-    temp_dir: PathBuf,
-}
-
-#[cfg(test)]
-impl Drop for StoreTestGuard {
-    fn drop(&mut self) {
-        let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
-        s.path = std::mem::take(&mut self.prev_path);
-        s.raw_text = std::mem::take(&mut self.prev_raw_text);
-        s.entries = std::mem::take(&mut self.prev_entries);
-        s.sens = self.prev_sens;
-        s.invert_y = self.prev_invert_y;
-        s.wheel_invert = self.prev_wheel_invert;
-        s.vehicle_auto_center = self.prev_auto_center;
-        s.keyboard_driving = self.prev_keyboard_driving;
-        s.enabled = self.prev_enabled;
-        s.profile = self.prev_profile;
-        s.bindings = Arc::new(build_bindings(&s.entries));
-        sync_atomics(&s);
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn isolate_store_for_test(tag: &str) -> StoreTestGuard {
-    let lock = MOUSE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let temp_dir = std::env::temp_dir().join(format!("larp-store-{tag}-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&temp_dir);
-    let mut s = store().lock().unwrap_or_else(|e| e.into_inner());
-    StoreTestGuard {
-        _lock: lock,
-        prev_path: std::mem::replace(&mut s.path, temp_dir.join("controls.ini")),
-        prev_raw_text: s.raw_text.clone(),
-        prev_entries: s.entries.clone(),
-        prev_sens: s.sens,
-        prev_invert_y: s.invert_y,
-        prev_wheel_invert: s.wheel_invert,
-        prev_auto_center: s.vehicle_auto_center,
-        prev_keyboard_driving: s.keyboard_driving,
-        prev_enabled: s.enabled,
-        prev_profile: s.profile,
-        temp_dir,
-    }
-}
-
-#[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -4850,29 +4888,68 @@ mod tests {
         assert_eq!(key_label(0xC0, Some('\u{8}')), "Grave");
     }
 
+    /// The F10 menu and the rebind note name a key by its cap, but the settings export and
+    /// controls.ini keep the US name: an export is read on other machines and layouts, and its
+    /// import (`clean_binding`) only knows those names. `walk` has no line in this controls.ini,
+    /// so its keys come from `LARP_WALK_KEY` and must follow the same split. The store is
+    /// process-wide, so the case runs in its own process with its own controls.ini.
     #[test]
     fn the_export_keeps_key_names_while_the_menu_shows_the_layout() {
-        fn german(vk: u8) -> Option<char> {
-            match vk {
-                0xC0 => Some('ö'),
-                0xBF => Some('#'),
-                _ => None,
+        const CASE: &str = "LARP_TEST_LAYOUT_LABELS_CASE";
+        if std::env::var_os(CASE).is_some() {
+            fn german(vk: u8) -> Option<char> {
+                match vk {
+                    0xBA => Some('ü'),
+                    0xC0 => Some('ö'),
+                    0xBF => Some('#'),
+                    _ => None,
+                }
             }
+            let ini = PathBuf::from(std::env::var_os("LARP_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            TEST_LAYOUT.with(|layout| layout.set(Some(german)));
+
+            // The menu shows the keys' German characters; the export keeps the
+            // names another machine reads as the same keys.
+            assert_eq!(format_binding("move_up"), "Ö, #");
+            let exported = binding_text("move_up");
+            assert_eq!(exported.as_deref(), Some("Grave, Slash"));
+            assert_eq!(clean_binding(exported.as_deref().unwrap()).as_deref(), Some("Grave, Slash"));
+
+            assert_eq!(format_binding("walk"), "Ü");
+            let walk = binding_text("walk");
+            assert_eq!(walk.as_deref(), Some("Semicolon"));
+            assert_eq!(clean_binding(walk.as_deref().unwrap()).as_deref(), Some("Semicolon"));
+
+            let (name, saved) = rebind_control("move_up", 0xBA).unwrap();
+            assert_eq!(name, "Semicolon");
+            assert_eq!(shown_key(&name), "Ü");
+            assert_eq!(format_binding("move_up"), "Ü");
+            assert_eq!(binding_text("move_up").as_deref(), Some("Semicolon"));
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert_eq!(parse_ini_text(&text).get("move_up").map(String::as_str), Some("Semicolon"));
+            return;
         }
-        let _store = isolate_store_for_test("layout-labels-export");
-        store()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .insert("move_up".to_owned(), "Grave, Slash".to_owned());
-        TEST_LAYOUT.with(|layout| layout.set(Some(german)));
-        let shown = format_binding("move_up");
-        let exported = binding_text("move_up");
-        TEST_LAYOUT.with(|layout| layout.set(None));
-        // The menu shows the keys' German characters; the export keeps the
-        // names another machine reads as the same keys.
-        assert_eq!(shown, "Ö, #");
-        assert_eq!(exported.as_deref(), Some("Grave, Slash"));
+
+        let dir = std::env::temp_dir().join(format!("larp-layout-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        std::fs::write(&ini, "move_up = Grave, Slash\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env("LARP_CONTROLS_INI", &ini)
+            .env("LARP_WALK_KEY", "Semicolon")
+            .env(CASE, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -4891,6 +4968,40 @@ mod tests {
             let name = vk_name(vk);
             assert_eq!(parse_vk(&name), Some(vk), "round-trip failed for {vk:#x} ({name})");
         }
+    }
+
+    #[test]
+    fn first_controls_save_creates_a_missing_file_and_preserves_an_unread_file() {
+        let dir = std::env::temp_dir().join(format!("larp-controls-first-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let stale = dir.join(format!("controls.ini.{}.0.new", std::process::id()));
+        std::fs::write(&stale, "interrupted save").unwrap();
+        save_atomic(&path, "jump = E", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "interrupted save");
+        // Another writer won after our complete first save was staged.
+        let other = dir.join("other.new");
+        std::fs::write(&other, "invert_y = 1").unwrap();
+        assert!(publish_new(&other, &path).is_err());
+        assert!(save_atomic(&path, "invert_y = 1", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "jump = E");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn editing_controls_keeps_the_utf8_bom_and_updates_the_first_key_once() {
+        let raw = "\u{FEFF}invert_y = off\r\njump = E\r\ninvert_y = on\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "0");
+        assert_eq!(edited, "\u{FEFF}invert_y = 0\r\njump = E\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["jump"]), "\u{FEFF}invert_y = 0\r\n");
+    }
+
+    #[test]
+    fn editing_a_later_key_keeps_one_utf8_bom_on_the_first_line() {
+        let raw = "\u{FEFF}jump = E\r\ninvert_y = off\r\n";
+        let edited = upsert_ini_key(raw, "invert_y", &[], "1");
+        assert_eq!(edited, "\u{FEFF}jump = E\r\ninvert_y = 1\r\n");
+        assert_eq!(remove_ini_keys(&edited, &["invert_y"]), "\u{FEFF}jump = E\r\n");
     }
 
     #[test]

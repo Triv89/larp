@@ -95,6 +95,9 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 - **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
 - **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
 - **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+- **If disk space is low:** Check which cache subfolder is growing. On builds with the [decoded cache space guard](https://github.com/larpcity/larp/pull/5356), `cache\dstorage` stops adding decoded results when another write would bring free space below 10 GiB, based on its latest free-space check. It checks again after roughly 256 MiB of writes and stops adding results if it cannot read the drive's free space. This guard leaves existing files in place and applies only to `dstorage`. To reclaim space, exit Larp and remove the derived cache files you no longer need. The next run may rebuild them.
+- **F10 playtime.** The counter measures elapsed time after the title starts, including loading and time spent paused or minimized. With all instances of `larp` closed, copy `<data_dir>\<title id>\playtime.txt` to back up the total, or delete just that file to reset it to zero.
+
 ---
 
 ### 13. Can I change the title's recording-thread count?
