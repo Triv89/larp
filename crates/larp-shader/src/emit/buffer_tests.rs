@@ -2464,19 +2464,25 @@ mod gpu {
                 "v_mbcnt(-1) (wave64={wave64}) must not emit countbits (unaryBits.i32): {ops:?}"
             );
         }
-        // Live RTX 5080 hardware execution check (WaveSize(32) compute shaders):
-        // lane 0 has 0 bits below it -> v_mbcnt_lo(-1, 5) == 5, v_mbcnt_hi(-1, 7) == 7.
+        // Live hardware execution check: lane 0 has 0 bits below it ->
+        // v_mbcnt_lo(-1, 5) == 5, v_mbcnt_hi(-1, 7) == 7. The harness stores v0
+        // to one dword from every lane, and which lane's store lands last is up
+        // to the GPU (lane 31 on an RX 9060 XT, #5937), so only lane 0 runs. The
+        // lane still comes from the wave, not a folded constant.
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Ok(host) = device(false) {
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
-            let lo_shader = build_cs_with(&lo_body, false, [32, 1, 1], false, false);
+            let (lo_shader, ops) = super::super::shader::recording(|| {
+                build_cs_with(&lo_body, false, [1, 1, 1], false, false)
+            });
+            assert!(ops.iter().any(|o| o == "waveGetLaneIndex"), "{ops:?}");
             let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_lo");
             assert_eq!(got[0], 5, "hardware v_mbcnt_lo(-1, 5) on lane 0 must be 5");
 
             let hi_body = [0xD766_0000u32, 193 | ((128 + 7) << 9)];
-            let hi_shader = build_cs_with(&hi_body, false, [32, 1, 1], false, false);
+            let hi_shader = build_cs_with(&hi_body, false, [1, 1, 1], false, false);
             let got = run(&host, &hi_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_hi");
             assert_eq!(got[0], 7, "hardware v_mbcnt_hi(-1, 7) on lane 0 must be 7");
         }
