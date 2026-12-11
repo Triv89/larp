@@ -755,6 +755,35 @@ fn vk_name(vk: u8) -> String {
     }
 }
 
+/// The key as the layout prints it on the cap: `character`, the layout's
+/// character for `vk` ([`layout_character`]), when it has a printable one,
+/// else [`vk_name`] — the name `controls.ini` keeps, so what is stored does not
+/// depend on the layout that was active when the key was bound.
+fn label_in_layout(vk: u8, character: Option<char>) -> String {
+    match character {
+        Some(c) if !c.is_control() && c != ' ' => c.to_ascii_uppercase().to_string(),
+        _ => vk_name(vk),
+    }
+}
+
+/// [`label_in_layout`] for the layout that is active now.
+fn vk_label(vk: u8) -> String {
+    label_in_layout(vk, layout_character(vk))
+}
+
+/// The character the active layout puts on `vk`'s key, if it has one:
+/// `MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR)`. Its high bit marks a dead key,
+/// whose base character is still the one printed on the cap.
+fn layout_character(vk: u8) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+    };
+    // A key the layout does not carry (a mouse button, F1, the ISO key next to
+    // left Shift on a layout without one) has character 0: `vk_name` names it.
+    let mapped = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(0)) };
+    char::from_u32(mapped & 0x7fff_ffff)
+}
+
 fn normalize_rebind_vk(vk: u8) -> u8 {
     match vk {
         0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
@@ -1470,7 +1499,10 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
-pub(crate) fn format_binding(control_key: &str) -> String {
+/// The text the F10 Controls tab shows for a control, keys named by `name_of`:
+/// [`vk_label`] there, [`vk_name`] for the settings export ([`binding_text`]),
+/// which another build must read back on any layout.
+fn binding_with(control_key: &str, name_of: fn(u8) -> String) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
@@ -1484,10 +1516,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
                 "(unbound)".to_owned()
             } else {
-                let names: Vec<String> = trimmed
-                    .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
-                    .collect();
+                let names = format_keys(trimmed, name_of);
                 if names.is_empty() {
                     meta.default_text.to_owned()
                 } else {
@@ -1496,12 +1525,25 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name_of(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
         None => meta.default_text.to_owned(),
     }
+}
+
+/// `"0xBA, 0xBF"` as the names `name_of` gives its keys, in order.
+fn format_keys(trimmed: &str, name_of: fn(u8) -> String) -> Vec<String> {
+    trimmed
+        .split(',')
+        .filter_map(|p| parse_vk(p.trim()).map(name_of))
+        .collect()
+}
+
+/// The tab's text for a control: the cap's characters, as the layout prints them.
+pub(crate) fn format_binding(control_key: &str) -> String {
+    binding_with(control_key, vk_label)
 }
 
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
@@ -1519,7 +1561,8 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
         mark_custom(s);
     })?;
-    Ok((name, path))
+    // The file keeps `name`; the note names the key as the layout prints it.
+    Ok((vk_label(vk), path))
 }
 
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
@@ -1540,7 +1583,8 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 /// The key text of a control as the F10 Controls tab has it now, for the
 /// settings export: key names joined by `, `, or `none` when unbound.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    // Names, not labels: another build (or a user's other layout) reads this back.
+    let shown = binding_with(control_key, vk_name);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
@@ -4695,6 +4739,43 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    /// The German keys from #5883: the label is the character on the cap, not the US name.
+    /// `0xDC` is a dead key, so `MapVirtualKeyExW` sets the high bit and its base character is
+    /// what the cap prints; space and a key the layout does not have keep their name.
+    #[test]
+    fn a_key_is_labelled_with_the_character_the_layout_puts_on_it() {
+        for (vk, character, label) in [
+            (0xBA, Some('\u{fc}'), "\u{fc}"),
+            (0xC0, Some('\u{f6}'), "\u{f6}"),
+            (0xDE, Some('\u{e4}'), "\u{e4}"),
+            (0xDB, Some('\u{df}'), "\u{df}"),
+            (0xBF, Some('#'), "#"),
+            (0xBB, Some('+'), "+"),
+            (0xE2, Some('<'), "<"),
+            (0xDC, Some('^'), "^"),
+            (0x41, Some('a'), "A"),
+            (0xBA, None, "Semicolon"),
+            (0x20, Some(' '), "Space"),
+            (0x70, None, "F1"),
+            (0x01, None, "Mouse1"),
+        ] {
+            assert_eq!(label_in_layout(vk, character), label, "vk {vk:#04X}");
+        }
+    }
+
+    /// What `controls.ini` stores and what the settings export writes stays the US name
+    /// on every layout; only the tab's label moves. A config or export written on one
+    /// layout has to parse back on another.
+    #[test]
+    fn the_stored_and_exported_names_do_not_follow_the_layout() {
+        assert_eq!(vk_name(0xBA), "Semicolon");
+        assert_eq!(vk_name(0xC0), "Grave");
+        assert_eq!(vk_name(0xDE), "Quote");
+        assert_eq!(vk_name(0xE2), "0xE2");
+        // The export's text for a bound control, as `binding_text` builds it.
+        assert_eq!(format_keys("0xBA, 0xBF", vk_name), ["Semicolon", "Slash"]);
     }
 
     #[test]
