@@ -1888,6 +1888,27 @@ pub fn holding_input() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// When the menu's hold ended ([`holding_input`]); unset until then. Set
+/// once and never cleared: the title is held once a process.
+static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
+
+/// Ends the menu's hold: opens the world-load window ([`note_hold_ended`]),
+/// gives the title its input, and only then publishes the moment
+/// ([`input_given_at`]), so whoever sees the moment also sees the hold over.
+fn end_hold() {
+    note_hold_ended();
+    HOLD.store(false, Ordering::Relaxed);
+    let _ = INPUT_GIVEN.set(Instant::now());
+}
+
+/// When the title got its input: the end of the menu's hold
+/// ([`holding_input`]), however long the pipelines took. `None` while the
+/// hold has not ended, or not begun; it begins at the title's first
+/// creation of a pipeline. Once `Some`, [`holding_input`] reads `false`.
+pub fn input_given_at() -> Option<Instant> {
+    INPUT_GIVEN.get().copied()
+}
+
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
@@ -1995,8 +2016,7 @@ fn progress() {
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    note_hold_ended();
-                    HOLD.store(false, Ordering::Relaxed);
+                    end_hold();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -2050,8 +2070,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        note_hold_ended();
-        HOLD.store(false, Ordering::Relaxed);
+        end_hold();
     }
 }
 

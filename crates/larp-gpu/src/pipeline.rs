@@ -1005,6 +1005,12 @@ pub fn holding_input() -> bool {
     make::holding_input()
 }
 
+/// When the title got its input, the hold above over
+/// (`make::input_given_at`); `None` before.
+pub fn input_given_at() -> Option<std::time::Instant> {
+    make::input_given_at()
+}
+
 /// Holds the calling title thread until every queued pipeline is made
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
