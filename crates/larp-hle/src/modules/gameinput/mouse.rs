@@ -319,8 +319,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "view",
         aliases: &["back", "select"],
-        label: "Camera / View (Back)",
-        about: "Cycle camera distance or view mode.",
+        label: "Camera view (View)",
+        about: "Cycle camera distance or view mode. Going back in menus is B, the Reload / Crouch / Back row.",
         default_text: "V",
     },
     ControlMeta {
@@ -4335,6 +4335,25 @@ mod tests {
                 "no lean with the wheel open, non-gameplay camera ({vk:#x})"
             );
         }
+    }
+
+    /// #5931: the View row was labelled "(Back)", the Xbox 360 name of that
+    /// button, beside the B row that goes back in menus: a key set there to
+    /// leave a menu would press View instead. Only the B row may say "Back".
+    #[test]
+    fn only_the_b_row_is_labelled_back() {
+        let back: Vec<&str> = CONTROLS
+            .iter()
+            .filter(|m| m.label.contains("Back"))
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(back, ["reload"]);
+        let reload = CONTROLS.iter().find(|m| m.key == "reload").expect("a row");
+        assert!(reload.label.ends_with("(B)"), "{}", reload.label);
+        let view = CONTROLS.iter().find(|m| m.key == "view").expect("a row");
+        assert!(view.label.ends_with("(View)"), "{}", view.label);
+        // The file name `back` still binds View, as before: only the label changed.
+        assert!(view.aliases.contains(&"back"), "{:?}", view.aliases);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
