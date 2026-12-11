@@ -832,7 +832,18 @@ fn layout_char(_vk: u8) -> Option<char> {
 
 /// [`key_label`] on this machine's layout.
 fn shown_name(vk: u8) -> String {
+    #[cfg(test)]
+    if let Some(layout) = TEST_LAYOUT.with(std::cell::Cell::get) {
+        return key_label(vk, layout(vk));
+    }
     key_label(vk, layout_char(vk))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A keyboard layout for tests, in place of this machine's.
+    static TEST_LAYOUT: std::cell::Cell<Option<fn(u8) -> Option<char>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A key name from `controls.ini` (`Grave`) as the F10 menu shows it on
@@ -4837,6 +4848,31 @@ mod tests {
         // A blank or control character is no label.
         assert_eq!(key_label(0xC0, Some(' ')), "Grave");
         assert_eq!(key_label(0xC0, Some('\u{8}')), "Grave");
+    }
+
+    #[test]
+    fn the_export_keeps_key_names_while_the_menu_shows_the_layout() {
+        fn german(vk: u8) -> Option<char> {
+            match vk {
+                0xC0 => Some('ö'),
+                0xBF => Some('#'),
+                _ => None,
+            }
+        }
+        let _store = isolate_store_for_test("layout-labels-export");
+        store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .insert("move_up".to_owned(), "Grave, Slash".to_owned());
+        TEST_LAYOUT.with(|layout| layout.set(Some(german)));
+        let shown = format_binding("move_up");
+        let exported = binding_text("move_up");
+        TEST_LAYOUT.with(|layout| layout.set(None));
+        // The menu shows the keys' German characters; the export keeps the
+        // names another machine reads as the same keys.
+        assert_eq!(shown, "Ö, #");
+        assert_eq!(exported.as_deref(), Some("Grave, Slash"));
     }
 
     #[test]
