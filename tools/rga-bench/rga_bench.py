@@ -387,6 +387,8 @@ def run_main(args, parser):
     json_path, csv_path = (args.output.parent / (args.output.name + suffix) for suffix in (".json", ".csv"))
     if json_path.exists() or csv_path.exists():
         parser.error("choose a new output name")
+    if not json_path.parent.is_dir():
+        parser.error(f"no folder {json_path.parent} for the output")
     if not args.dxil_dir.is_dir():
         parser.error(f"no folder {args.dxil_dir}")
     if args.work.exists() and (not args.work.is_dir() or any(args.work.iterdir())):
@@ -448,8 +450,16 @@ def compare_main(args, parser):
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     names = args.names or [args.a.stem, args.b.stem]
-    # The table has arrows a Windows console's code page lacks; GitHub reads UTF-8.
-    sys.stdout.buffer.write(markdown(a, b, *names).encode("utf-8"))
+    text = markdown(a, b, *names)
+    if args.output:
+        try:
+            with args.output.open("x", encoding="utf-8") as dest:
+                dest.write(text)
+        except OSError as exc:
+            parser.error(f"cannot write a new {args.output}: {exc}")
+    else:
+        # The table has arrows a Windows console's code page lacks; GitHub reads UTF-8.
+        sys.stdout.buffer.write(text.encode("utf-8"))
     return 0
 
 
@@ -473,6 +483,7 @@ def main(argv=None):
     compare.add_argument("a", type=Path, help="result JSON of build A")
     compare.add_argument("b", type=Path, help="result JSON of build B")
     compare.add_argument("--names", nargs=2, metavar=("A", "B"), help="column names (default: file stems)")
+    compare.add_argument("--output", type=Path, help="write the Markdown to this new UTF-8 file, not stdout")
     args = parser.parse_args(argv)
     if args.command == "run":
         return run_main(args, run)

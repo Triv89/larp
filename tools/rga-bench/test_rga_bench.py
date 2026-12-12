@@ -296,6 +296,17 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("### RGA register use: main → main", done.stdout.decode("utf-8"))
 
+    def test_compare_writes_a_new_utf8_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path, output = Path(temp) / "main.json", Path(temp) / "comparison.md"
+            path.write_text(json.dumps(result([row("39f0e9aeb156a61c", "gfx1200", 256, 102, 2464)])))
+            self.assertEqual(rga_bench.main(["compare", str(path), str(path), "--output", str(output)]), 0)
+            self.assertIn("256 → 256 (0)", output.read_text(encoding="utf-8"))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+                rga_bench.main(["compare", str(path), str(path), "--output", str(output)])
+            self.assertIn("cannot write a new", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

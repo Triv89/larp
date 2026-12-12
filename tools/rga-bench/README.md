@@ -45,7 +45,7 @@ python rga_bench.py run main --rga $rga --dxc $dxc --dxil-dir D:\saved\main `
     --hash-file hashes.txt --target gfx1200 --target gfx1201 --work D:\rga\main
 python rga_bench.py run branch --rga $rga --dxc $dxc --dxil-dir D:\saved\branch `
     --hash-file hashes.txt --target gfx1200 --target gfx1201 --work D:\rga\branch
-python rga_bench.py compare main.json branch.json > comparison.md
+python rga_bench.py compare main.json branch.json --output comparison.md
 python -m unittest
 ```
 
@@ -74,6 +74,8 @@ setup and a command template without local paths. When the two result files
 differ in RGA version, compiler, root signature or targets, it says so above
 the table. Rows that failed, were skipped or exist in one file only are listed
 below it. `--names A B` sets the column names (default: the file names).
+`--output` writes the Markdown to a new UTF-8 file; without it, it goes to
+stdout as UTF-8, which a console redirect may re-encode.
 
 ## What the figures are
 
