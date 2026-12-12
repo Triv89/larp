@@ -104,6 +104,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub use queues::async_compute;
 mod record_stats;
 pub mod reflex;
 pub mod regions;

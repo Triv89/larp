@@ -329,6 +329,7 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
+        list.graphics_only("an occlusion query");
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {

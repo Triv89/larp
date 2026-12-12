@@ -334,23 +334,36 @@ fn spare_state() -> crate::draw::State {
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// Of `kind` (`crate::allocators`): the host lists of title lists of one
+/// kind are of one type (`crate::queues::list_kind`).
+fn idle_list(kind: usize) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let at = idle.0.iter().rposition(|Idle(list, _)| list.kind() == kind)?;
+    let Idle(list, bytes) = idle.0.swap_remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
-/// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// The kind of host list (`crate::allocators`) of title list `this`, a
+/// direct one for none.
+fn host_kind(this: This) -> usize {
+    if this.is_null() {
+        return crate::allocators::DIRECT;
+    }
+    // SAFETY: one of our lists; its kind is set when it is made.
+    crate::queues::list_kind(unsafe { (*this.cast::<List>()).kind })
+}
+
+/// A host list of `kind` open for recording on one of this thread's
+/// allocators (for the part after a cut): one that has run, or a new one.
+fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
+    match idle_list(kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_of(kind).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -361,10 +374,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(kind: usize) -> Option<crate::host::HostList> {
+    idle_list(kind).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_of(kind).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -486,7 +499,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
+    let kind = host_kind(this);
+    cut_with(this, wait, crate::pix::forward_enabled(), || fresh_list(kind));
 }
 
 fn cut_with(
@@ -588,13 +602,14 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    let kind = host_kind(this);
     end_at_write_with(
         this,
         address,
         what,
         bytes,
         crate::pix::forward_enabled(),
-        fresh_list,
+        || fresh_list(kind),
     );
 }
 
@@ -718,7 +733,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(host_kind(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -813,7 +828,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(host_kind(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -928,7 +943,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_of(crate::queues::list_kind(kind)) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
@@ -1712,6 +1727,7 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
+        list.graphics_only("the title's resolve");
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -1779,6 +1795,7 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    list.graphics_only("the title's clear of a render target");
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1830,6 +1847,7 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    list.graphics_only("the title's clear of a depth target");
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),

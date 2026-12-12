@@ -680,9 +680,17 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+            if larp_gpu::async_compute() {
+                tracing::warn!(
+                    "recording threads: the title's async compute is off, so its compute queues get no work and \
+                     LARP_ASYNC_COMPUTE=1 changes nothing (LARP_SUBRENDER_WORKERS=5 keeps the title's own)"
+                );
+            }
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

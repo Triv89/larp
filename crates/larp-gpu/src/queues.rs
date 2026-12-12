@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,19 +74,48 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
+/// The type of host queue [`COMPUTE`] without [`async_compute`]. A second
+/// direct queue takes the host lists as they are made (all direct) and
+/// every resource state the layer moves textures to. The waits between the
+/// queues are fence waits, which a queue of any type takes as they are.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+/// The type host queue [`COMPUTE`] is made of: a compute queue
+/// (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) with [`async_compute`], else
+/// [`COMPUTE_TYPE`].
+pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
+    if async_compute() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { COMPUTE_TYPE }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
+    host_queue(kind, one())
+}
+
+/// [`for_kind`], with `LARP_ONE_QUEUE` as `one`.
+fn host_queue(kind: u32, one: bool) -> usize {
+    if kind == 2 && !one { COMPUTE } else { GRAPHICS }
+}
+
+/// The kind of command allocator and list (`crate::allocators`) of the
+/// host lists of a title list of kind `kind`: those that run on the
+/// compute queue are compute lists with [`async_compute`].
+pub(crate) fn list_kind(kind: u32) -> usize {
+    queue_list_kind(for_kind(kind))
+}
+
+/// The kind of command allocator and list (`crate::allocators`) of every
+/// list sent to host queue `queue` among a submission's lists (the title's,
+/// their preludes, the lists behind them, the compare of card copies, the
+/// title's waits recorded again): a queue runs lists of its own type only.
+pub(crate) fn queue_list_kind(queue: usize) -> usize {
+    allocator_kind(queue, async_compute())
+}
+
+/// [`queue_list_kind`], with [`async_compute`] as `on`.
+fn allocator_kind(queue: usize, on: bool) -> usize {
+    if queue == COMPUTE && on { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
 }
 
 /// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
@@ -103,6 +134,63 @@ fn one() -> bool {
         }
         on
     })
+}
+
+/// `LARP_ASYNC_COMPUTE=1` (an experiment, off by default): host queue
+/// [`COMPUTE`] is a compute queue, so the title's compute queues'
+/// submissions run on the card's compute engines beside its graphics
+/// work, and every list sent there is a compute list ([`queue_list_kind`]).
+/// What a compute list cannot take ends the process with a message
+/// ([`not_on_compute`]); barriers it can take are passed as a compute list
+/// takes them (`crate::barriers::compute_global`). Only the title's compute
+/// queues are moved: they get work only where the title's own async
+/// compute is on, which the extra recording threads turn off
+/// (`LARP_SUBRENDER_WORKERS=5` keeps the title's five and its switch).
+fn parse_async_compute(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim() == "1")
+}
+
+/// Why `LARP_ASYNC_COMPUTE=1` is not taken: the title's compute queues run
+/// on the graphics queue (`one`), or submissions are sent at once to the
+/// graphics queue (`late` off, `LARP_GPU_TIMING`).
+fn async_refused(one: bool, late: bool) -> Option<&'static str> {
+    if one {
+        Some("LARP_ONE_QUEUE=1 runs the title's compute queues' submissions on the graphics queue")
+    } else if !late {
+        Some("LARP_GPU_TIMING sends every submission to the graphics queue")
+    } else {
+        None
+    }
+}
+
+/// Whether host queue [`COMPUTE`] is a compute queue
+/// ([`parse_async_compute`]). Read once; said once in the log.
+pub fn async_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if !parse_async_compute(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref()) {
+            return false;
+        }
+        if let Some(why) = async_refused(one(), crate::host::late()) {
+            tracing::warn!("host queues: LARP_ASYNC_COMPUTE=1 not taken ({why}); the compute host queue stays a direct queue");
+            return false;
+        }
+        tracing::info!(
+            "host queues: async compute (LARP_ASYNC_COMPUTE=1, an experiment): the title's compute queues' submissions \
+             run on a compute queue (D3D12_COMMAND_LIST_TYPE_COMPUTE) as compute lists; the title submits to them only \
+             where its own async compute is on (LARP_SUBRENDER_WORKERS=5)"
+        );
+        true
+    })
+}
+
+/// Ends the process: `what`, which the layer was to record into a compute
+/// queue's list, is something no compute list takes ([`async_compute`]).
+pub(crate) fn not_on_compute(what: std::fmt::Arguments) -> ! {
+    crate::host::fail(format_args!(
+        "async compute (LARP_ASYNC_COMPUTE=1): {what} in a list of the compute queue, which a compute list cannot \
+         take; run without LARP_ASYNC_COMPUTE"
+    ))
 }
 
 /// The other host queue.
@@ -456,8 +544,12 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
+#[path = "queues/hardware_test.rs"]
+mod hardware_test;
+
+#[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{COMPUTE, GRAPHICS, allocator_kind, async_refused, host_queue, parse_async_compute, parse_one_queue};
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {
@@ -466,5 +558,41 @@ mod tests {
         assert!(!parse_one_queue(None));
         assert!(!parse_one_queue(Some("0 ")));
         assert!(!parse_one_queue(Some("true")));
+    }
+
+    #[test]
+    fn async_compute_flag_is_one_alone() {
+        assert!(parse_async_compute(Some("1")));
+        assert!(parse_async_compute(Some(" 1 \r\n")));
+        assert!(!parse_async_compute(None));
+        assert!(!parse_async_compute(Some("")));
+        assert!(!parse_async_compute(Some("0")));
+        assert!(!parse_async_compute(Some("true")));
+    }
+
+    #[test]
+    fn async_compute_is_refused_where_compute_work_runs_on_the_graphics_queue() {
+        assert_eq!(async_refused(false, true), None);
+        assert!(async_refused(true, true).is_some_and(|why| why.contains("LARP_ONE_QUEUE")));
+        assert!(async_refused(false, false).is_some_and(|why| why.contains("LARP_GPU_TIMING")));
+    }
+
+    #[test]
+    fn every_list_of_a_queue_is_of_its_type() {
+        use crate::allocators::{COMPUTE as COMPUTE_LISTS, DIRECT};
+        // Without the switch every list is direct, as both queues are.
+        for kind in 0..4 {
+            for one in [false, true] {
+                assert_eq!(allocator_kind(host_queue(kind, one), false), DIRECT);
+            }
+        }
+        // With it the compute queue's lists are compute lists, and only
+        // the title's compute kind goes there.
+        assert_eq!(host_queue(2, false), COMPUTE);
+        assert_eq!(allocator_kind(COMPUTE, true), COMPUTE_LISTS);
+        assert_eq!(allocator_kind(GRAPHICS, true), DIRECT);
+        for kind in [0, 1, 3] {
+            assert_eq!(allocator_kind(host_queue(kind, false), true), DIRECT);
+        }
     }
 }
