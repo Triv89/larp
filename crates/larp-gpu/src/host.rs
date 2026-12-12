@@ -8282,6 +8282,10 @@ impl Host {
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
+        if recorded && !closed && kind == crate::allocators::COMPUTE {
+            // The wait left out would be a wait missing on the compute queue.
+            crate::queues::not_on_compute(format_args!("the title's waits recorded again did not close"));
+        }
         let out = if recorded && closed { list.cast().ok() } else { None };
         keep_small_of(kind, number, (lease, list), Vec::new());
         out
