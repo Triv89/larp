@@ -12,8 +12,9 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-GENERIC_RS = HERE / "rs.hlsl"
-# The macro in rs.hlsl that holds the root signature.
+# The root signatures `--rs` picks from; the first is the default.
+RS_FILES = {"generic": HERE / "rs.hlsl", "extended": HERE / "rs-ext.hlsl"}
+# The macro in each of them that holds the root signature.
 RS_MACRO = "RS"
 
 HASH = re.compile(r"[0-9a-f]{16}")
@@ -276,13 +277,14 @@ def run_process(command):
     return done.stdout.decode("utf-8", errors="replace")
 
 
-def compile_root_signature(dxc, work):
-    """rs.hlsl compiled by `dxc` into `work`/rs.bin."""
+def compile_root_signature(dxc, work, which="generic"):
+    """The `which` root signature file (a key of RS_FILES) compiled by `dxc` into `work`/rs.bin."""
     rs_bin = work / "rs.bin"
-    command = [str(dxc), "-T", "rootsig_1_1", "-E", RS_MACRO, "-Fo", str(rs_bin), str(GENERIC_RS)]
+    source = RS_FILES[which]
+    command = [str(dxc), "-T", "rootsig_1_1", "-E", RS_MACRO, "-Fo", str(rs_bin), str(source)]
     done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
     if done.returncode != 0 or not rs_bin.is_file():
-        raise ValueError("dxc could not compile rs.hlsl: " + done.stdout.decode("utf-8", errors="replace").strip())
+        raise ValueError(f"dxc could not compile {source.name}: " + done.stdout.decode("utf-8", errors="replace").strip())
     return rs_bin
 
 
@@ -407,7 +409,7 @@ def run_main(args, parser):
                      f"{', '.join(supported) or 'none'}")
     args.work.mkdir(parents=True, exist_ok=True)
     try:
-        rs_bin = args.rs_bin or compile_root_signature(args.dxc, args.work)
+        rs_bin = args.rs_bin or compile_root_signature(args.dxc, args.work, args.rs)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if not rs_bin.is_file():
@@ -422,7 +424,7 @@ def run_main(args, parser):
             "rga_version": version,
             "offline": args.offline,
             "targets": targets,
-            "rs_source": f"{args.rs_bin.name} as given" if args.rs_bin else "generic rs.hlsl",
+            "rs_source": f"{args.rs_bin.name} as given" if args.rs_bin else RS_FILES[args.rs].name,
             "rs_sha256": sha256(rs_bin),
             "dxil_dir": str(args.dxil_dir),
         },
@@ -476,7 +478,9 @@ def main(argv=None):
     run.add_argument("--target", action="append", help="RGA target, repeatable (default gfx1200)")
     rs = run.add_mutually_exclusive_group(required=True)
     rs.add_argument("--rs-bin", type=Path, help="serialized root signature to use")
-    rs.add_argument("--dxc", type=Path, help="dxc.exe, to compile the generic rs.hlsl")
+    rs.add_argument("--dxc", type=Path, help="dxc.exe, to compile rs.hlsl or rs-ext.hlsl")
+    run.add_argument("--rs", choices=list(RS_FILES), default="generic",
+                     help="root signature --dxc compiles: generic (rs.hlsl, default) or extended (rs-ext.hlsl)")
     run.add_argument("--offline", action="store_true", help="RGA's bundled compiler, not the installed driver's")
     run.add_argument("--work", type=Path, required=True, help="new or empty folder for RGA's own outputs")
     compare = commands.add_parser("compare", help="Markdown table of two result files")

@@ -3,11 +3,13 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import rga_bench
 
@@ -176,6 +178,43 @@ class MetadataTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             rga_bench.amdgpu_metadata(b"MZ" + b"\0" * 100)
         self.assertIn("not a little-endian ELF64", str(caught.exception))
+
+
+class RootSignatureTests(unittest.TestCase):
+    @staticmethod
+    def parameters(which):
+        """The root signature's entries as text, and its size in DWORDs."""
+        source = rga_bench.RS_FILES[which].read_text(encoding="utf-8")
+        macro = re.search(r'#define RS "(.*)"', source).group(1)
+        entries = re.findall(r"(?:CBV|SRV|UAV|DescriptorTable)\((?:[^()]|\([^()]*\))*\)", macro)
+        cost = {"CBV": 2, "SRV": 2, "UAV": 2, "DescriptorTable": 1}
+        return entries, sum(cost[e.split("(")[0]] for e in entries)
+
+    def test_extended_is_the_generic_plus_root_descriptors_within_64_dwords(self):
+        generic, generic_dwords = self.parameters("generic")
+        extended, extended_dwords = self.parameters("extended")
+        self.assertEqual(extended[:len(generic)], generic)
+        self.assertTrue(all(e.startswith(("SRV(", "UAV(")) and "space=1" in e for e in extended[len(generic):]))
+        self.assertEqual((generic_dwords, extended_dwords), (8, 24))
+        self.assertLessEqual(extended_dwords, 64)
+
+    def test_dxc_gets_the_file_that_was_asked_for(self):
+        done = subprocess.CompletedProcess([], 0, stdout=b"")
+        for which, name in (("generic", "rs.hlsl"), ("extended", "rs-ext.hlsl")):
+            with tempfile.TemporaryDirectory() as temp, mock.patch.object(subprocess, "run", return_value=done) as run:
+                (Path(temp) / "rs.bin").write_bytes(b"x")
+                rga_bench.compile_root_signature("dxc.exe", Path(temp), which)
+            command = run.call_args.args[0]
+            self.assertEqual(Path(command[-1]).name, name)
+            self.assertEqual(command[1:5], ["-T", "rootsig_1_1", "-E", "RS"])
+
+    def test_run_option_defaults_to_the_generic_signature(self):
+        seen = []
+        with mock.patch.object(rga_bench, "run_main", side_effect=lambda args, parser: seen.append(args) or 0):
+            base = ["run", "out", "--rga", "r", "--dxil-dir", "d", "--dxc", "x", "--work", "w"]
+            rga_bench.main(base)
+            rga_bench.main(base + ["--rs", "extended"])
+        self.assertEqual([a.rs for a in seen], ["generic", "extended"])
 
 
 class BenchTests(unittest.TestCase):

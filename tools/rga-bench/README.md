@@ -88,11 +88,25 @@ metadata's VGPR, SGPR and scratch figures equal the CSV's, and fails the row
 when they don't.
 
 - **Generic root signature.** `rs.hlsl` declares a generic root signature
-  (`--dxc` compiles it into the work folder). It is not the root signature
-  larp builds for a program at run time, so the figures compare two
-  translations with each other; they are not the counts the driver reaches in
-  game. Keep the same root signature for both builds; the results record its
-  sha256.
+  (`--dxc` compiles it into the work folder): a CBV at b0, an SRV table at
+  t128 space1, root SRVs at t252 and t253 space1 and a sampler table, 8 of the
+  64 DWORDs a root signature may have. It is not the root signature larp
+  builds for a program at run time, so the figures compare two translations
+  with each other; they are not the counts the driver reaches in game. Keep
+  the same root signature for both builds; the results record its sha256.
+- **Extended root signature.** A program that binds a root descriptor
+  `rs.hlsl` lacks fails in RGA with "compute pipeline state creation failed".
+  Of 30 of the costliest compute programs, 5 did: they bind root SRVs at
+  t248 to t250 and t255 and root UAVs at u248, u249, u252 and u254, all in
+  space1. `--rs extended` makes `--dxc` compile `rs-ext.hlsl` instead:
+  `rs.hlsl` plus those eight root descriptors, 24 of the 64 DWORDs (a root
+  CBV, SRV or UAV costs 2, a table 1). It is as generic as `rs.hlsl`. The
+  default stays `rs.hlsl`, because the driver may place root arguments past
+  its user-data registers differently with 16 more DWORDs, which could move a
+  program's SGPR count; the bench has not measured that. Use one choice for
+  both builds, and for all programs of a comparison; `compare` reports a
+  difference in root signature above its table. `--rs` has no effect with
+  `--rs-bin`.
 - **Compiler.** Without `--offline`, RGA may compile with the installed AMD
   driver; note the driver version with the results. With `--offline` it uses
   the compiler bundled with RGA. Keep the same choice for both builds.
